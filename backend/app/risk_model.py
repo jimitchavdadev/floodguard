@@ -12,7 +12,7 @@ def train_flood_risk_model() -> xgb.XGBClassifier:
         [80.0, 0.85, 3.0, 0.82],
     ])
     y = np.array([0, 0, 1, 1, 0, 1])
-    model = xgb.XGBClassifier(n_estimators=12, max_depth=3, learning_rate=0.2, eval_metric="logloss")
+    model = xgb.XGBClassifier(n_estimators=20, max_depth=3, learning_rate=0.25, min_child_weight=0.1, eval_metric="logloss")
     model.fit(X, y)
     return model
 
