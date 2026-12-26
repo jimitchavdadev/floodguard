@@ -1,30 +1,21 @@
 import os
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 import redis
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.models import Base, DrainageSensor, FloodIncident, FloodZone, SessionLocal, engine
 from app.risk_model import predict_flood_risk
-
-Base.metadata.create_all(bind=engine)
+from app.schemas import DispatchRequest, RainfallIngest, RiskQuery
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://127.0.0.1:16405/0")
-redis_client = redis.Redis.from_url(REDIS_URL, decode_responses=True)
-
-app = FastAPI(title="FloodGuard API", version="1.0.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+redis_client = redis.Redis.from_url(REDIS_URL, decode_responses=True, socket_connect_timeout=2)
 
 
 def get_db():
@@ -61,37 +52,45 @@ def seed_if_empty(db: Session) -> None:
     db.commit()
 
 
-@app.on_event("startup")
-def on_startup():
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    Base.metadata.create_all(bind=engine)
     with SessionLocal() as db:
         seed_if_empty(db)
+    yield
 
 
-class RiskQuery(BaseModel):
-    zone_name: str
-    rainfall_mm_hr: float
-    drain_load_pct: float
-    elevation_m: float
-    impervious_ratio: float
+cors_origins = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGIN", "http://127.0.0.1:13105,http://localhost:13105").split(",")
+    if origin.strip()
+]
 
-
-class RainfallIngest(BaseModel):
-    zone_id: str
-    station_code: str = "RG-AUTO-01"
-    rainfall_mm_hr: float
-    drain_load_pct: float
-
-
-class DispatchRequest(BaseModel):
-    crew_name: str
-    status: str = "DISPATCHED"
+app = FastAPI(title="FloodGuard API", version="1.0.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
+)
 
 
 @app.get("/api/v1/health")
 def health(db: Session = Depends(get_db)):
-    db.execute(text("SELECT 1"))
-    redis_ok = bool(redis_client.ping())
-    return {"status": "ok", "service": "floodguard-api", "redis": redis_ok}
+    db_ok = False
+    redis_ok = False
+    try:
+        db.execute(text("SELECT 1"))
+        db_ok = True
+    except Exception:
+        db_ok = False
+    try:
+        redis_ok = bool(redis_client.ping())
+    except Exception:
+        redis_ok = False
+    payload = {"status": "ok" if (db_ok and redis_ok) else "degraded", "service": "floodguard-api", "db": db_ok, "redis": redis_ok}
+    return JSONResponse(status_code=200 if db_ok else 503, content=payload)
 
 
 @app.get("/api/v1/zones")
@@ -114,7 +113,7 @@ def list_zones(db: Session = Depends(get_db)):
 
 @app.get("/api/v1/sensors")
 def list_sensors(db: Session = Depends(get_db)):
-    rows = db.query(DrainageSensor).order_by(DrainageSensor.recorded_at.desc()).limit(20).all()
+    rows = db.query(DrainageSensor).order_by(DrainageSensor.recorded_at.desc()).limit(25).all()
     return [
         {
             "id": s.id,
@@ -183,7 +182,10 @@ def ingest_rainfall(req: RainfallIngest, db: Session = Depends(get_db)):
                 status="OPEN",
             )
         )
-        redis_client.set(f"floodguard:alert:{zone.id}", pred["alert_level"], ex=3600)
+        try:
+            redis_client.set(f"floodguard:alert:{zone.id}", pred["alert_level"], ex=3600)
+        except Exception:
+            pass
 
     db.commit()
     return {"sensor_id": sensor.id, "incident_id": incident_id, **pred}
@@ -194,7 +196,12 @@ def dispatch_incident(inc_id: str, req: DispatchRequest, db: Session = Depends(g
     inc = db.query(FloodIncident).filter(FloodIncident.id == inc_id).first()
     if not inc:
         raise HTTPException(status_code=404, detail="Incident not found")
-    inc.assigned_crew = req.crew_name
+    if inc.status == "RESOLVED":
+        raise HTTPException(status_code=409, detail="Incident is already resolved")
+    if req.status == "RESOLVED" and inc.status == "OPEN" and not inc.assigned_crew:
+        inc.assigned_crew = req.crew_name
+    else:
+        inc.assigned_crew = req.crew_name
     inc.status = req.status
     db.commit()
     return {"id": inc.id, "status": inc.status, "assigned_crew": inc.assigned_crew}
